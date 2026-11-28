@@ -1363,7 +1363,7 @@ bool Blockchain::prevalidate_miner_transaction(const block& b, uint64_t height, 
 }
 //------------------------------------------------------------------
 // This function validates the miner transaction reward
-bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_block_weight, uint64_t fee, uint64_t& base_reward, uint64_t already_generated_coins, bool &partial_block_reward, uint8_t version, difficulty_type difficulty)
+bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_block_weight, uint64_t fee, uint64_t& base_reward, uint64_t already_generated_coins, bool &partial_block_reward, uint8_t version, difficulty_type difficulty, int64_t block_interval_seconds)
 {
   LOG_PRINT_L3("Blockchain::" << __func__);
   //validate reward
@@ -1392,7 +1392,10 @@ bool Blockchain::validate_miner_transaction(const block& b, size_t cumulative_bl
     get_last_n_blocks_weights(last_blocks_weights, CRYPTONOTE_REWARD_BLOCKS_WINDOW);
     median_weight = epee::misc_utils::median(last_blocks_weights);
   }
-  if (!get_block_reward(median_weight, cumulative_block_weight, already_generated_coins, base_reward, version, difficulty))
+  // Galimi v18: block_interval_seconds carries the real block interval from
+  // handle_block_to_main_chain, so the recomputed reward includes the time
+  // bonus/punishment exactly as the miner's template computed it.
+  if (!get_block_reward(median_weight, cumulative_block_weight, already_generated_coins, base_reward, version, difficulty, block_interval_seconds))
   {
     MERROR_VER("block weight " << cumulative_block_weight << " is bigger than allowed for this blockchain");
     return false;
@@ -1530,7 +1533,11 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
   m_tx_pool.lock();
   const epee::scope_guard unlock_guard([&]() { m_tx_pool.unlock(); });
   CRITICAL_REGION_LOCAL(m_blockchain_lock);
-  if (m_btc_valid && !from_block) {
+  // Galimi v18: the cached template's coinbase was computed for the block
+  // interval at cache time, but cache reuse may bump the timestamp forward
+  // across a time-bonus band boundary, which would make the coinbase amount
+  // mismatch what validators recompute. Skip the template cache from v18 on.
+  if (m_btc_valid && !from_block && m_hardfork->get_current_version() < HF_VERSION_TIME_BONUS) {
     // The pool cookie is atomic. The lack of locking is OK, as if it changes
     // just as we compare it, we'll just use a slightly old template, but
     // this would be the case anyway if we'd lock, and the change happened
@@ -1659,11 +1666,30 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
     b.timestamp = median_ts;
   }
 
+  // Galimi v18: interval between this template's timestamp and its
+  // predecessor's. The coinbase built below must carry the band-adjusted
+  // reward that validators will recompute from the mined block's timestamp
+  // and its predecessor's, so the real interval is passed here whenever the
+  // predecessor is in the main-chain DB (the normal and from_block-on-main
+  // cases). For a template built on an alternative-chain tip the
+  // predecessor is not in the DB; the interval stays -1 (multiplier
+  // skipped) rather than guessing from an unrelated main-chain block.
+  int64_t block_interval_seconds = -1;
+  try
+  {
+    const uint64_t prev_height = m_db->get_block_height(b.prev_id);
+    block_interval_seconds = std::max<int64_t>(0, (int64_t)b.timestamp - (int64_t)m_db->get_block_timestamp(prev_height));
+  }
+  catch (const std::exception&)
+  {
+    block_interval_seconds = -1;
+  }
+
   CHECK_AND_ASSERT_MES(diffic, false, "difficulty overhead.");
 
   size_t txs_weight;
   uint64_t fee;
-  if (!m_tx_pool.fill_block_template(b, median_weight, already_generated_coins, txs_weight, fee, expected_reward, b.major_version, diffic, include_sensitive))
+  if (!m_tx_pool.fill_block_template(b, median_weight, already_generated_coins, txs_weight, fee, expected_reward, b.major_version, diffic, include_sensitive, block_interval_seconds))
   {
     return false;
   }
@@ -1728,7 +1754,7 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
   //make blocks coin-base tx looks close to real coinbase tx to get truthful blob weight
   uint8_t hf_version = b.major_version;
   size_t max_outs = hf_version >= 4 ? 1 : 11;
-  bool r = construct_miner_tx(height, median_weight, already_generated_coins, txs_weight, fee, miner_address, b.miner_tx, ex_nonce, max_outs, hf_version, diffic);
+  bool r = construct_miner_tx(height, median_weight, already_generated_coins, txs_weight, fee, miner_address, b.miner_tx, ex_nonce, max_outs, hf_version, diffic, block_interval_seconds);
   CHECK_AND_ASSERT_MES(r, false, "Failed to construct miner tx, first chance");
   cumulative_weight = txs_weight + get_transaction_weight(b.miner_tx);
 #if defined(DEBUG_CREATE_BLOCK_TEMPLATE)
@@ -1737,7 +1763,7 @@ bool Blockchain::create_block_template(block& b, const crypto::hash *from_block,
 #endif
   for (size_t try_count = 0; try_count != 10; ++try_count)
   {
-    r = construct_miner_tx(height, median_weight, already_generated_coins, cumulative_weight, fee, miner_address, b.miner_tx, ex_nonce, max_outs, hf_version, diffic);
+    r = construct_miner_tx(height, median_weight, already_generated_coins, cumulative_weight, fee, miner_address, b.miner_tx, ex_nonce, max_outs, hf_version, diffic, block_interval_seconds);
 
     CHECK_AND_ASSERT_MES(r, false, "Failed to construct miner tx, second chance");
     size_t coinbase_weight = get_transaction_weight(b.miner_tx);
@@ -3584,6 +3610,8 @@ bool Blockchain::check_fee(size_t tx_weight, uint64_t fee) const
       difficulty = m_db->get_block_cumulative_difficulty(blockchain_height - 1) - m_db->get_block_cumulative_difficulty(blockchain_height - 2);
     else if (blockchain_height == 1)
       difficulty = m_db->get_block_cumulative_difficulty(0);
+    // Galimi v18: fee estimation only; no block interval is passed, so the
+    // time multiplier is skipped (neutral base reward), as intended here.
     if (!get_block_reward(median, 1, already_generated_coins, base_reward, version, difficulty))
       return false;
   }
@@ -3682,6 +3710,8 @@ void Blockchain::get_dynamic_base_fee_estimate_2021_scaling(uint64_t grace_block
     fee_difficulty = m_db->get_block_cumulative_difficulty(db_height - 1) - m_db->get_block_cumulative_difficulty(db_height - 2);
   else if (db_height == 1)
     fee_difficulty = m_db->get_block_cumulative_difficulty(0);
+  // Galimi v18: fee estimation only; no block interval is passed, so the
+  // time multiplier is skipped (neutral base reward), as intended here.
   if (!get_block_reward(m_current_block_cumul_weight_limit / 2, 1, already_generated_coins, base_reward, version, fee_difficulty))
   {
     MERROR("Failed to determine block reward, using placeholder " << print_money(BLOCK_REWARD_OVERESTIMATE) << " as a high bound");
@@ -4288,6 +4318,12 @@ leave:
   TIME_MEASURE_START(vmt);
   uint64_t base_reward = 0;
   uint64_t already_generated_coins = blockchain_height ? m_db->get_block_already_generated_coins(blockchain_height - 1) : 0;
+  // Galimi v18: the block interval (this block's timestamp minus its
+  // predecessor's, clamped at >= 0) drives the time bonus/punishment in
+  // get_block_reward. This consensus path always passes the real interval.
+  int64_t block_interval_seconds = -1;
+  if (blockchain_height > 0)
+    block_interval_seconds = std::max<int64_t>(0, (int64_t)bl.timestamp - (int64_t)m_db->get_block_timestamp(blockchain_height - 1));
   if (is_genesis_block)
   {
     // Galimi genesis: the coinbase is intentionally empty (zero premine), so no
@@ -4308,7 +4344,7 @@ leave:
       return false;
     }
   }
-  else if(!validate_miner_transaction(bl, cumulative_block_weight, fee_summary, base_reward, already_generated_coins, bvc.m_partial_block_reward, m_hardfork->get_current_version(), current_diffic))
+  else if(!validate_miner_transaction(bl, cumulative_block_weight, fee_summary, base_reward, already_generated_coins, bvc.m_partial_block_reward, m_hardfork->get_current_version(), current_diffic, block_interval_seconds))
   {
     MERROR_VER("Block with id: " << id << " has incorrect miner transaction");
     bvc.m_verifivation_failed = true;

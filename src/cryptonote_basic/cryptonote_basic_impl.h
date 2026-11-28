@@ -63,7 +63,15 @@ namespace cryptonote {
   /************************************************************************/
   size_t get_min_block_weight(uint8_t version);
   size_t get_max_tx_size();
-  bool get_block_reward(size_t median_weight, size_t current_block_weight, uint64_t already_generated_coins, uint64_t &reward, uint8_t version, difficulty_type difficulty);
+  // Galimi v18: block_interval_seconds is dt = this block's timestamp minus
+  // its predecessor's (seconds, clamped at >= 0 by the caller). The default
+  // -1 means "interval not available" (estimation call sites) and skips the
+  // v18 time multiplier entirely; consensus paths always pass the real dt.
+  bool get_block_reward(size_t median_weight, size_t current_block_weight, uint64_t already_generated_coins, uint64_t &reward, uint8_t version, difficulty_type difficulty, int64_t block_interval_seconds = -1);
+
+  // Galimi v18: time-based reward multiplier as an integer percent of the
+  // base reward for a block arriving dt seconds after its predecessor.
+  uint64_t galimi_v18_time_multiplier_percent(int64_t block_interval_seconds);
 
   std::string get_account_address_as_str(
       network_type nettype

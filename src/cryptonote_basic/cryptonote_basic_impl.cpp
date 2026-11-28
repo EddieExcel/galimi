@@ -106,7 +106,18 @@ static const uint8_t GALIMI_CURVE[256] = {
     148, 151, 154, 157, 160, 163, 166, 169, 172, 175, 178, 181, 184, 188, 191, 194,
     198, 201, 205, 208, 212, 215, 219, 223, 227, 230, 234, 238, 242, 246, 250, 255,
 };
-  bool get_block_reward(size_t median_weight, size_t current_block_weight, uint64_t already_generated_coins, uint64_t &reward, uint8_t version, difficulty_type difficulty) {
+  // Galimi v18 time bonus / punishment bands (see get_block_reward below).
+  // dt = block timestamp - predecessor block timestamp, in seconds.
+  uint64_t galimi_v18_time_multiplier_percent(int64_t block_interval_seconds) {
+    if (block_interval_seconds < 30)  return 150; // quick block bonus
+    if (block_interval_seconds < 60)  return 125;
+    if (block_interval_seconds < 120) return 110;
+    if (block_interval_seconds <= 240) return 90;
+    if (block_interval_seconds <= 600) return 75;
+    return 50; // slow block punishment, and the floor
+  }
+
+  bool get_block_reward(size_t median_weight, size_t current_block_weight, uint64_t already_generated_coins, uint64_t &reward, uint8_t version, difficulty_type difficulty, int64_t block_interval_seconds) {
     (void)already_generated_coins; // Galimi: the block reward is a function of the difficulty target, not of coins emitted so far
     // Galimi tokenomics: base_reward = floor(log2(target)) * COIN, where target = (2^256 - 1) / difficulty.
     // Computed with exact integer arithmetic (msb of the 256-bit target): deterministic on every node.
@@ -121,6 +132,46 @@ static const uint8_t GALIMI_CURVE[256] = {
     if (version >= 17) // Galimi v17 (hardfork at height 100): anchored emission curve
       reward_units = GALIMI_CURVE[reward_units];
     uint64_t base_reward = (uint64_t)reward_units * COIN;
+
+    // Galimi v18 (hardfork at height 40000): time bonus / punishment.
+    // The v17 base reward above is multiplied by a factor that depends on
+    // how quickly this block followed its predecessor (dt = this block's
+    // timestamp - previous block's timestamp, seconds, clamped at >= 0 by
+    // the caller):
+    //     dt < 30    -> 150%   (quick block bonus)
+    //     30 - 59    -> 125%
+    //     60 - 119   -> 110%
+    //     120 - 240  ->  90%
+    //     241 - 600  ->  75%
+    //     dt > 600   ->  50%   (slow block punishment, and the floor: the
+    //                           reward never drops below half the base, so
+    //                           perpetual emission is preserved)
+    // Design intent: block arrivals are a Poisson process around the 120 s
+    // target, so roughly two thirds of blocks naturally land under target;
+    // the bands are tilted (top bonus +50%, the modal band pays only +10%)
+    // so the expected multiplier over the natural block-time distribution
+    // stays ~1.0 and the v17 emission schedule is neither inflated nor
+    // deflated, while miners are paid to keep hashrate online consistently.
+    // block_interval_seconds < 0 means "interval not available" (fee/reward
+    // estimation call sites): the multiplier is skipped entirely (neutral
+    // 100%). Consensus validation and block-template creation always pass
+    // the real interval, so the miner's claimed coinbase matches what
+    // validators recompute. Integer arithmetic only: a 128-bit intermediate
+    // (mul128/div128_64, as in the weight penalty below) computes
+    // floor(base_reward * pct / 100); for Galimi base rewards (whole GAL *
+    // COIN, COIN = 10^12) every band is exact, with no rounding loss.
+    // The multiplier is applied BEFORE the block-weight penalty below,
+    // which is unchanged.
+    if (version >= HF_VERSION_TIME_BONUS && block_interval_seconds >= 0)
+    {
+      const uint64_t pct = galimi_v18_time_multiplier_percent(block_interval_seconds);
+      uint64_t product_hi;
+      const uint64_t product_lo = mul128(base_reward, pct, &product_hi);
+      uint64_t adj_hi, adj_lo;
+      div128_64(product_hi, product_lo, 100, &adj_hi, &adj_lo, NULL, NULL);
+      assert(0 == adj_hi);
+      base_reward = adj_lo;
+    }
 
     uint64_t full_reward_zone = get_min_block_weight(version);
 

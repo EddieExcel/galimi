@@ -38,6 +38,9 @@ const hardfork_t mainnet_hard_forks[] = {
   { 1, 0, 0, 1791306500 },
   { 16, 1, 0, 1791306600 },
   { 17, 100, 0, 1791393000 },
+  // v18: time-based block reward bonus/punishment (see get_block_reward in
+  // cryptonote_basic_impl.cpp). Time is an estimate; the height governs.
+  { 18, 40000, 0, 1796083200 },
 };
 const size_t num_mainnet_hard_forks = sizeof(mainnet_hard_forks) / sizeof(mainnet_hard_forks[0]);
 const uint64_t mainnet_hard_fork_version_1_till = 0;
